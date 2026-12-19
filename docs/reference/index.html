@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Reference Guide | kannuki</title>
+  <meta name="description" content="Advisory locking for ActiveRecord with modern Rails conventions.">
+  <link rel="icon" href="../gem.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<header>
+  <nav aria-label="Project">
+    <a class="brand" href="../"><img src="../gem.svg" width="36" height="36" alt="">kannuki</a>
+    <a href="https://github.com/ydah/kannuki">GitHub <span aria-hidden="true">↗</span></a>
+  </nav>
+</header>
+<main class="manual">
+  <aside><details open><summary>On this page</summary>
+<a href="#basic-usage">Basic Usage</a>
+<a href="#model-extension">Model Extension</a>
+<a href="#activejob-integration">ActiveJob Integration</a>
+<a href="#configuration">Configuration</a>
+<a href="#instrumentation">Instrumentation</a>
+<a href="#testing">Testing</a>
+<a href="#database-support">Database Support</a>
+<a href="#requirements">Requirements</a>
+</details></aside>
+  <article>
+    <h1>Reference Guide</h1>
+    <p>Examples and options from the <a href="https://github.com/ydah/kannuki#readme">kannuki README on main</a>. Check the <a href="https://rubygems.org/gems/kannuki">published version</a> for release availability.</p>
+<h2 id="basic-usage">Basic Usage</h2>
+<h3>Simple Lock</h3>
+<pre><code class="language-ruby">Kannuki.with_lock(&quot;my_critical_section&quot;) do
+  # Exclusive execution
+end
+</code></pre>
+<h3>With Timeout</h3>
+<pre><code class="language-ruby">Kannuki.with_lock(&quot;process_order&quot;, timeout: 10) do
+  # Returns false if lock not acquired within 10 seconds
+end
+</code></pre>
+<h3>Non-blocking (Try Lock)</h3>
+<pre><code class="language-ruby">result = Kannuki.try_lock(&quot;quick_check&quot;) do
+  perform_quick_operation
+end
+puts &quot;Lock was not available&quot; if result == false
+</code></pre>
+<h3>Raise on Failure</h3>
+<pre><code class="language-ruby">Kannuki.lock!(&quot;must_succeed&quot;) do
+  critical_operation
+end
+# =&gt; raises Kannuki::LockNotAcquiredError if lock unavailable
+</code></pre>
+<h2 id="model-extension">Model Extension</h2>
+<pre><code class="language-ruby">class Order &lt; ApplicationRecord
+  kannuki :number_generation, scope: :organization_id
+end
+</code></pre>
+<p>Usage:</p>
+<pre><code class="language-ruby">order.with_number_generation_lock do
+  order.number = organization.orders.maximum(:number).to_i + 1
+  order.save!
+end
+
+# Non-blocking
+order.try_number_generation_lock { ... }
+
+# Raise on failure
+order.number_generation_lock! { ... }
+
+# Check if locked
+order.number_generation_locked?
+</code></pre>
+<p>Ad-hoc locking:</p>
+<pre><code class="language-ruby">order.with_lock(&quot;custom_operation&quot;) do
+  # Lock key: &quot;orders/123/custom_operation&quot;
+end
+</code></pre>
+<h2 id="activejob-integration">ActiveJob Integration</h2>
+<h3>Prevent Concurrent Execution</h3>
+<pre><code class="language-ruby">class HeavyImportJob &lt; ApplicationJob
+  with_lock :import, key: -&gt; { arguments.first }
+  
+  def perform(import_id)
+    # Exclusive execution per import_id
+  end
+end
+</code></pre>
+<h3>Skip Duplicate Jobs</h3>
+<pre><code class="language-ruby">class DataSyncJob &lt; ApplicationJob
+  unique_by_lock on_conflict: :skip
+  
+  def perform(resource_type, resource_id)
+    # Only one job with same arguments runs at a time
+  end
+end
+</code></pre>
+<h2 id="configuration">Configuration</h2>
+<pre><code class="language-ruby"># config/initializers/kannuki.rb
+Kannuki.configure do |config|
+  config.default_timeout = 30
+  config.default_strategy = :blocking
+  config.key_prefix = &quot;myapp&quot;
+  config.enable_instrumentation = Rails.env.production?
+  config.retry_attempts = 3
+  config.retry_interval = 0.5
+  config.retry_backoff = :exponential
+end
+</code></pre>
+<h3>Strategies</h3>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>:blocking</code></td>
+<td>Waits until lock available or timeout (default)</td>
+</tr>
+<tr>
+<td><code>:non_blocking</code></td>
+<td>Returns immediately if unavailable</td>
+</tr>
+<tr>
+<td><code>:retry</code></td>
+<td>Retries with configurable backoff</td>
+</tr>
+</tbody>
+</table>
+<pre><code class="language-ruby">Kannuki.with_lock(&quot;op&quot;, strategy: :retry, retry_attempts: 5) { ... }
+</code></pre>
+<h2 id="instrumentation">Instrumentation</h2>
+<p>Kannuki emits ActiveSupport::Notifications events:</p>
+<ul>
+<li><code>acquired.kannuki</code></li>
+<li><code>released.kannuki</code></li>
+<li><code>failed.kannuki</code></li>
+<li><code>timeout.kannuki</code></li>
+<li><code>waiting.kannuki</code></li>
+</ul>
+<pre><code class="language-ruby">ActiveSupport::Notifications.subscribe(/\.kannuki$/) do |name, start, finish, id, payload|
+  duration = (finish - start) * 1000
+  Rails.logger.info &quot;[Kannuki] #{name}: #{payload[:lock_key]} (#{duration.round(2)}ms)&quot;
+end
+</code></pre>
+<h2 id="testing">Testing</h2>
+<pre><code class="language-ruby">RSpec.configure do |config|
+  config.before { Kannuki::Testing.enable! }
+  config.after { Kannuki::Testing.clear! }
+end
+
+# In tests
+Kannuki::Testing.simulate_lock_held(&quot;my_lock&quot;)
+result = Kannuki.try_lock(&quot;my_lock&quot;) { &quot;success&quot; }
+expect(result).to be false
+</code></pre>
+<h2 id="database-support">Database Support</h2>
+<h3>PostgreSQL</h3>
+<table>
+<thead>
+<tr>
+<th>Feature</th>
+<th>Supported</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Session-level locks</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Transaction-level locks</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Shared locks</td>
+<td>Yes</td>
+</tr>
+</tbody>
+</table>
+<h3>MySQL</h3>
+<table>
+<thead>
+<tr>
+<th>Feature</th>
+<th>Supported</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Session-level locks</td>
+<td>Yes</td>
+</tr>
+<tr>
+<td>Transaction-level locks</td>
+<td>No</td>
+</tr>
+<tr>
+<td>Shared locks</td>
+<td>No</td>
+</tr>
+</tbody>
+</table>
+<h2 id="requirements">Requirements</h2>
+<ul>
+<li>Ruby &gt;= 3.1</li>
+<li>Rails &gt;= 7.0</li>
+<li>PostgreSQL &gt;= 12 or MySQL &gt;= 8.0</li>
+</ul>
+  </article>
+</main>
+<footer>
+  <a href="https://rubygems.org/gems/kannuki">RubyGems</a>
+  <a href="https://github.com/ydah/kannuki#readme">README</a>
+  <a href="https://github.com/ydah/kannuki/issues">Issues</a>
+</footer>
+</body>
+</html>
